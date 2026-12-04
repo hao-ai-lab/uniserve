@@ -56,7 +56,9 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import Float32, Int32, Int64, const_expr
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync
+from cutlass.cutlass_dsl import dsl_user_op
 
 from ._prefix_block_kernel import (
     _LOG2_E,
@@ -74,6 +76,42 @@ _WORKSPACE_TABLE = 1
 # of the current one remain to be issued, which hides the claim behind the
 # tile's last key tiles.
 _REQUEST_LEAD = 2
+
+
+@dsl_user_op
+def _acquire_cluster(
+    barrier: cute.Pointer, phase: Int32, *, loc=None, ip=None
+) -> None:
+    """Acquire a barrier phase that another CTA of the cluster completed.
+
+    The pipeline's wait is ``mbarrier.try_wait.parity`` without a scope:
+    it acquires at CTA scope, which synchronizes only with threads of this
+    CTA. A relaxed cluster-scope ``try_wait`` observes the completed phase
+    and ``fence.acquire.sync_restrict::shared::cluster`` then orders this
+    thread's shared-memory reads after the writes that phase tracked.
+    Inline PTX, since ``cute.arch`` offers neither qualifier.
+    """
+    llvm.inline_asm(
+        None,
+        [
+            barrier.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            Int32(phase).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n\t"
+        ".reg .pred done;\n\t"
+        "retry:\n\t"
+        "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 "
+        "done, [$0], $1;\n\t"
+        "@!done bra retry;\n\t"
+        "fence.acquire.sync_restrict::shared::cluster.cluster;\n\t"
+        "}\n",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 class CausalBlockAttentionSm100(PrefixBlockAttentionSm100):
@@ -712,6 +750,13 @@ class CausalBlockAttentionSm100(PrefixBlockAttentionSm100):
         """
         s_work, work_consumer = work
         handle = work_consumer.wait_and_advance()
+        # The leader CTA's scheduler warp fills this stage and completes its
+        # barrier from the other CTA (st.async); the wait above acquires at
+        # CTA scope only. The phase flips whenever the stage index wraps.
+        _acquire_cluster(
+            handle.get_origin().sync_object_full.get_barrier(handle.index),
+            (handle.count // self.work_stages) % 2,
+        )
         stage = s_work[None, handle.index]
         item = tuple(stage[word] for word in range(self.work_words))
         cute.arch.sync_warp()
